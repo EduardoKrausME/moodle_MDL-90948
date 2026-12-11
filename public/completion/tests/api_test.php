@@ -387,4 +387,108 @@ final class api_test extends \advanced_testcase {
             }
         }
     }
+
+    /**
+     * Global processing must keep course roles, existing criteria and completion states independent.
+     */
+    public function test_mark_course_completions_activity_criteria_pending_candidates(): void {
+        global $CFG, $DB;
+        require_once($CFG->dirroot . '/completion/criteria/completion_criteria_activity.php');
+
+        $generator = $this->getDataGenerator();
+        $this->setAdminUser();
+
+        // Nothing to process when there are no activity criteria.
+        $generator->create_course(['enablecompletion' => 1]);
+        $this->assertSame(0, api::mark_course_completions_activity_criteria());
+        $this->assertSame(0, $DB->count_records('course_completion_crit_compl'));
+
+        $coursea = $generator->create_course(['enablecompletion' => 1]);
+        $courseb = $generator->create_course(['enablecompletion' => 1]);
+        $disabledcourse = $generator->create_course(['enablecompletion' => 1]);
+        $activities = [];
+        $criteria = [];
+        foreach ([$coursea, $courseb, $disabledcourse] as $course) {
+            $activity = $generator->create_module('data', ['course' => $course->id], ['completion' => COMPLETION_ENABLED]);
+            $criteriadata = (object) [
+                'id' => $course->id,
+                'criteria_activity' => [$activity->cmid => 1],
+            ];
+            $criterion = new \completion_criteria_activity();
+            $criterion->update_config($criteriadata);
+            $activities[$course->id] = $activity->cmid;
+            $criteria[$course->id] = $DB->get_field('course_completion_criteria', 'id', [
+                'course' => $course->id,
+                'criteriatype' => COMPLETION_CRITERIA_TYPE_ACTIVITY,
+                'moduleinstance' => $activity->cmid,
+            ], MUST_EXIST);
+        }
+
+        $pending = $generator->create_user();
+        $othercourse = $generator->create_user();
+        $norole = $generator->create_user();
+        $existing = $generator->create_user();
+        $incomplete = $generator->create_user();
+
+        foreach ([$pending, $existing, $incomplete] as $user) {
+            $generator->enrol_user($user->id, $coursea->id);
+        }
+        $generator->enrol_user($othercourse->id, $courseb->id);
+        $generator->enrol_user($pending->id, $disabledcourse->id);
+
+        // A second course role must not create duplicate completion records.
+        $teacherrole = $DB->get_field('role', 'id', ['shortname' => 'editingteacher'], MUST_EXIST);
+        role_assign($teacherrole, $pending->id, \context_course::instance($coursea->id)->id);
+
+        // COMPLETION_COMPLETE is accepted even when a passing grade is required.
+        $DB->set_field('course_modules', 'completionpassgrade', 1, ['id' => $activities[$courseb->id]]);
+        $DB->set_field('course', 'enablecompletion', 0, ['id' => $disabledcourse->id]);
+
+        $now = time();
+        $previous = new \completion_criteria_completion([
+            'course' => $coursea->id,
+            'criteriaid' => $criteria[$coursea->id],
+            'userid' => $existing->id,
+        ], DATA_OBJECT_FETCH_BY_KEY);
+        $previous->mark_complete($now - 100);
+
+        // Insert source completion records without triggering instant course completion.
+        $candidates = [
+            [$coursea, $pending, COMPLETION_COMPLETE],
+            [$coursea, $othercourse, COMPLETION_COMPLETE],
+            [$coursea, $norole, COMPLETION_COMPLETE],
+            [$coursea, $existing, COMPLETION_COMPLETE],
+            [$coursea, $incomplete, COMPLETION_INCOMPLETE],
+            [$courseb, $othercourse, COMPLETION_COMPLETE],
+            [$disabledcourse, $pending, COMPLETION_COMPLETE],
+        ];
+        foreach ($candidates as [$course, $user, $state]) {
+            $DB->insert_record('course_modules_completion', [
+                'coursemoduleid' => $activities[$course->id],
+                'userid' => $user->id,
+                'completionstate' => $state,
+                'viewed' => COMPLETION_NOT_VIEWED,
+                'timemodified' => $now,
+            ]);
+        }
+
+        // Run twice to verify that processing is idempotent.
+        for ($i = 0; $i < 2; $i++) {
+            $this->assertSame(0, api::mark_course_completions_activity_criteria());
+            $this->assertSame(3, $DB->count_records('course_completion_crit_compl'));
+
+            foreach ([
+                [$coursea, $pending, $now],
+                [$coursea, $existing, $now - 100],
+                [$courseb, $othercourse, $now],
+            ] as [$course, $user, $expectedtime]) {
+                $completion = $DB->get_record('course_completion_crit_compl', [
+                    'course' => $course->id,
+                    'criteriaid' => $criteria[$course->id],
+                    'userid' => $user->id,
+                ], '*', MUST_EXIST);
+                $this->assertEquals($expectedtime, $completion->timecompleted);
+            }
+        }
+    }
 }

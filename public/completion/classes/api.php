@@ -133,6 +133,20 @@ class api {
     public static function mark_course_completions_activity_criteria($userdata = null): int {
         global $DB;
 
+        // The global task checks pending activity completions before looking up course roles.
+        if (!$userdata) {
+            foreach (self::get_pending_activity_criteria() as $record) {
+                $completion = new \completion_criteria_completion(
+                    (array) $record,
+                    DATA_OBJECT_FETCH_BY_KEY
+                );
+
+                $completion->mark_complete($record->timecompleted);
+            }
+
+            return 0;
+        }
+
         // Get all users who meet this criteria
         $sql = "SELECT DISTINCT c.id AS course,
                                 cr.id AS criteriaid,
@@ -165,26 +179,243 @@ class api {
             'completionstatefail' => COMPLETION_COMPLETE_FAIL
         ];
 
-        if ($userdata) {
-            $params['courseid'] = $userdata['courseid'];
-            $params['userid'] = $userdata['userid'];
-            $sql .= " AND c.id = :courseid AND ra.userid = :userid";
-            // Mark as complete.
-            $record = $DB->get_record_sql($sql, $params);
-            if ($record) {
-                $completion = new \completion_criteria_completion((array) $record, DATA_OBJECT_FETCH_BY_KEY);
-                $result = $completion->mark_complete($record->timecompleted);
-                return $result;
-            }
-        } else {
-            // Loop through completions, and mark as complete.
-            $rs = $DB->get_recordset_sql($sql, $params);
+        $params['courseid'] = $userdata['courseid'];
+        $params['userid'] = $userdata['userid'];
+        $sql .= " AND c.id = :courseid AND ra.userid = :userid";
+        // Mark as complete.
+        $record = $DB->get_record_sql($sql, $params);
+        if ($record) {
+            $completion = new \completion_criteria_completion((array) $record, DATA_OBJECT_FETCH_BY_KEY);
+            $result = $completion->mark_complete($record->timecompleted);
+            return $result;
+        }
+
+        return 0;
+    }
+
+    /**
+     * Get pending activity-based course completion criteria.
+     *
+     * Only query course role assignments for users with pending completions.
+     * Candidate records are buffered to avoid overlapping database recordsets.
+     *
+     * @return \Generator Pending activity criteria completion records.
+     */
+    private static function get_pending_activity_criteria(): \Generator {
+        global $DB;
+
+        $batchsize = 50;
+        $rolebatchsize = 500;
+
+        $sql = "SELECT cr.id AS criteriaid,
+                       cr.course,
+                       con.id AS contextid,
+                       cm.completionpassgrade
+                  FROM {course_completion_criteria} cr
+                  JOIN {course} c
+                    ON c.id = cr.course
+                  JOIN {context} con
+                    ON con.instanceid = c.id
+                  JOIN {course_modules} cm
+                    ON cm.id = cr.moduleinstance
+                 WHERE cr.criteriatype = :criteriatype
+                       AND con.contextlevel = :contextlevel
+                       AND c.enablecompletion = 1";
+
+        $params = [
+            'criteriatype' => COMPLETION_CRITERIA_TYPE_ACTIVITY,
+            'contextlevel' => CONTEXT_COURSE,
+        ];
+
+        $groups = [];
+        $criterioncontexts = [];
+
+        $rs = $DB->get_recordset_sql($sql, $params);
+
+        try {
             foreach ($rs as $record) {
-                $completion = new \completion_criteria_completion((array) $record, DATA_OBJECT_FETCH_BY_KEY);
-                $completion->mark_complete($record->timecompleted);
+                $states = [COMPLETION_COMPLETE];
+
+                if ($record->completionpassgrade !== null) {
+                    if ((int) $record->completionpassgrade === 1) {
+                        $states[] = COMPLETION_COMPLETE_PASS;
+                    } else if ((int) $record->completionpassgrade === 0) {
+                        $states[] = COMPLETION_COMPLETE_PASS;
+                        $states[] = COMPLETION_COMPLETE_FAIL;
+                    }
+                }
+
+                $criteriaid = (int) $record->criteriaid;
+                $contextid = (int) $record->contextid;
+                $key = implode(',', $states);
+
+                $criterioncontexts[$criteriaid] = $contextid;
+                $groups[$key][] = $criteriaid;
             }
+        } finally {
             $rs->close();
         }
-        return 0;
+
+        if (!$groups) {
+            return;
+        }
+
+        foreach ($groups as $key => $criteriaids) {
+            $states = array_map('intval', explode(',', (string) $key));
+
+            foreach (array_chunk($criteriaids, $batchsize) as $ids) {
+                [$criteriasql, $criteriaparams] = $DB->get_in_or_equal(
+                    $ids,
+                    SQL_PARAMS_NAMED,
+                    'crit',
+                );
+
+                [$statesql, $stateparams] = $DB->get_in_or_equal(
+                    $states,
+                    SQL_PARAMS_NAMED,
+                    'state',
+                );
+
+                $sql = "SELECT cr.course,
+                               cr.id AS criteriaid,
+                               mc.userid,
+                               mc.timemodified AS timecompleted
+                          FROM {course_completion_criteria} cr
+                          JOIN {course_modules_completion} mc
+                            ON mc.coursemoduleid = cr.moduleinstance
+                     LEFT JOIN {course_completion_crit_compl} cc
+                            ON cc.criteriaid = cr.id
+                           AND cc.userid = mc.userid
+                         WHERE cr.id {$criteriasql}
+                               AND mc.completionstate {$statesql}
+                               AND cc.id IS NULL";
+
+                // Close the database recordset before role lookups or completion writes.
+            // Large candidate sets spill to disk instead of growing PHP memory without bound.
+            $buffer = fopen('php://temp/maxmemory:2097152', 'w+b');
+
+                if ($buffer === false) {
+                    throw new \RuntimeException(
+                        'Unable to create completion buffer',
+                    );
+                }
+
+                try {
+                    $rs = $DB->get_recordset_sql(
+                        $sql,
+                        $criteriaparams + $stateparams,
+                    );
+
+                    try {
+                        foreach ($rs as $record) {
+                            $line = json_encode(
+                                $record,
+                                JSON_THROW_ON_ERROR,
+                            ) . "\n";
+
+                            if (fwrite($buffer, $line) !== strlen($line)) {
+                                throw new \RuntimeException(
+                                    'Unable to write completion buffer',
+                                );
+                            }
+                        }
+                    } finally {
+                        $rs->close();
+                    }
+
+                    rewind($buffer);
+
+                    $records = [];
+
+                    while (($line = fgets($buffer)) !== false) {
+                        $records[] = json_decode(
+                            $line,
+                            false,
+                            512,
+                            JSON_THROW_ON_ERROR
+                        );
+
+                        if (count($records) >= $rolebatchsize) {
+                            yield from self::filter_activity_criteria_roles(
+                                $records,
+                                $criterioncontexts,
+                            );
+
+                            $records = [];
+                        }
+                    }
+
+                    if (!feof($buffer)) {
+                        throw new \RuntimeException(
+                            'Unable to read completion buffer',
+                        );
+                    }
+
+                    if ($records) {
+                        yield from self::filter_activity_criteria_roles(
+                            $records,
+                            $criterioncontexts
+                        );
+                    }
+                } finally {
+                    fclose($buffer);
+                }
+            }
+        }
+    }
+
+    /**
+     * Filter pending completion criteria by course role assignments.
+     *
+     * @param array $records Pending completion records.
+     * @param array $criterioncontexts Context ID indexed by criterion ID.
+     * @return \Generator Records with a matching role assignment in the course context.
+     */
+    private static function filter_activity_criteria_roles(
+        array $records,
+        array $criterioncontexts,
+    ): \Generator {
+        global $DB;
+
+        $usersbycontext = [];
+        $allowed = [];
+
+        foreach ($records as $record) {
+            $contextid = $criterioncontexts[$record->criteriaid];
+            $usersbycontext[$contextid][$record->userid] = true;
+        }
+
+        foreach ($usersbycontext as $contextid => $users) {
+            [$usersql, $params] = $DB->get_in_or_equal(
+                array_keys($users),
+                SQL_PARAMS_NAMED,
+                'usr',
+            );
+
+            $sql = "SELECT DISTINCT userid
+                      FROM {role_assignments}
+                     WHERE contextid = :contextid
+                           AND userid {$usersql}";
+
+            $params['contextid'] = $contextid;
+
+            $rs = $DB->get_recordset_sql($sql, $params);
+
+            try {
+                foreach ($rs as $record) {
+                    $allowed[$contextid][$record->userid] = true;
+                }
+            } finally {
+                $rs->close();
+            }
+        }
+
+        foreach ($records as $record) {
+            $contextid = $criterioncontexts[$record->criteriaid];
+
+            if (isset($allowed[$contextid][$record->userid])) {
+                yield $record;
+            }
+        }
     }
 }
